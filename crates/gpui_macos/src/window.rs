@@ -130,6 +130,7 @@ unsafe extern "C" {
 unsafe fn build_classes() {
     unsafe {
         WINDOW_CLASS = build_window_class("GPUIWindow", class!(NSWindow));
+        accesskit_macos::add_focus_forwarder_to_window_class("GPUIWindow");
         PANEL_CLASS = build_window_class("GPUIPanel", class!(NSPanel));
         VIEW_CLASS = {
             let mut decl = ClassDecl::new("GPUIView", class!(NSView)).unwrap();
@@ -3202,6 +3203,82 @@ extern "C" fn toggle_tab_bar(this: &Object, _sel: Sel, _id: id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
+
+    const CONTENT_VIEW_IVAR: &str = "contentView";
+    const FOCUSED_ELEMENT_IVAR: &str = "focusedElement";
+    static FOCUS_FORWARDING_TEST_CLASSES: OnceLock<(&'static Class, &'static Class)> =
+        OnceLock::new();
+
+    extern "C" fn test_content_view(this: &Object, _: Sel) -> id {
+        unsafe { *this.get_ivar(CONTENT_VIEW_IVAR) }
+    }
+
+    extern "C" fn test_accessibility_focused_ui_element(this: &Object, _: Sel) -> id {
+        unsafe { *this.get_ivar(FOCUSED_ELEMENT_IVAR) }
+    }
+
+    fn focus_forwarding_test_classes() -> (&'static Class, &'static Class) {
+        *FOCUS_FORWARDING_TEST_CLASSES.get_or_init(|| unsafe {
+            let Some(mut content_view_decl) =
+                ClassDecl::new("GPUIFocusForwardingTestView", class!(NSView))
+            else {
+                panic!("failed to declare GPUI focus-forwarding test view class");
+            };
+            content_view_decl.add_ivar::<id>(FOCUSED_ELEMENT_IVAR);
+            content_view_decl.add_method(
+                sel!(accessibilityFocusedUIElement),
+                test_accessibility_focused_ui_element as extern "C" fn(&Object, Sel) -> id,
+            );
+            let content_view_class = content_view_decl.register();
+
+            let Some(mut window_decl) =
+                ClassDecl::new("GPUIFocusForwardingTestWindow", &*WINDOW_CLASS)
+            else {
+                panic!("failed to declare GPUI focus-forwarding test window class");
+            };
+            window_decl.add_ivar::<id>(CONTENT_VIEW_IVAR);
+            window_decl.add_method(
+                sel!(contentView),
+                test_content_view as extern "C" fn(&Object, Sel) -> id,
+            );
+            let window_class = window_decl.register();
+
+            (window_class, content_view_class)
+        })
+    }
+
+    #[test]
+    fn gpui_window_forwards_accessibility_focus_to_its_content_view() {
+        unsafe {
+            let gpui_window_class = &*WINDOW_CLASS;
+            assert!(
+                gpui_window_class
+                    .instance_methods()
+                    .iter()
+                    .any(|method| method.name() == sel!(accessibilityFocusedUIElement)),
+                "GPUIWindow must own the focus-forwarding selector"
+            );
+
+            let (window_class, content_view_class) = focus_forwarding_test_classes();
+            let window = objc::runtime::class_createInstance(window_class, 0);
+            let content_view = objc::runtime::class_createInstance(content_view_class, 0);
+            let focused_element = objc::runtime::class_createInstance(class!(NSObject), 0);
+            assert!(!window.is_null());
+            assert!(!content_view.is_null());
+            assert!(!focused_element.is_null());
+            (*window).set_ivar(CONTENT_VIEW_IVAR, content_view);
+            (*content_view).set_ivar(FOCUSED_ELEMENT_IVAR, focused_element);
+
+            let forwarded_element: id = msg_send![window, accessibilityFocusedUIElement];
+            assert_ne!(forwarded_element, content_view);
+            assert_eq!(forwarded_element, focused_element);
+
+            objc::runtime::object_dispose(window);
+            objc::runtime::object_dispose(content_view);
+            objc::runtime::object_dispose(focused_element);
+        }
+    }
 
     #[test]
     fn display_id_for_screen_returns_none_for_null_screen() {
